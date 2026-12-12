@@ -379,6 +379,7 @@ class DatabaseService(context: Context) :
         createPendingStabilitySendTable(db)
         createStabilitySettlementsTable(db)
         createDeferredSyncTable(db)
+        createAwaitingLspBooksTable(db)
         createTradeIndexes(db)
         addTradeOldBackingColumn(db)
         addPaymentBackingColumns(db)
@@ -505,6 +506,91 @@ class DatabaseService(context: Context) :
             }
         }
         return changed
+    }
+
+    /**
+     * Sends whose stable deduction waits for a trusted price. The LSP books such a send at its own
+     * price and syncs. Until a newer sync or trade result lands, a payment to the LSP would pay the
+     * gap between the two prices.
+     */
+    private fun createAwaitingLspBooksTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS awaiting_lsp_books (
+                payment_id TEXT PRIMARY KEY NOT NULL,
+                user_channel_id TEXT NOT NULL,
+                sync_version INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """
+        )
+    }
+
+    /** Marks [paymentId]'s deduction as waiting for the LSP's books, at the channel's version. */
+    fun markAwaitingLspBooks(
+        paymentId: String,
+        userChannelId: String,
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+    ) {
+        writableDatabase.execSQL(
+            """
+            INSERT OR IGNORE INTO awaiting_lsp_books
+                (payment_id, user_channel_id, sync_version, created_at)
+            SELECT ?, user_channel_id, sync_version, ? FROM channels WHERE user_channel_id = ?
+            """
+                .trimIndent(),
+            arrayOf<Any>(paymentId, nowSecs, userChannelId),
+        )
+    }
+
+    /**
+     * True while a send's deduction still waits for the LSP's books: no newer sync or trade result
+     * has reached its channel, and the wait is younger than [maxAgeSecs]. Answered, expired and
+     * orphaned marks are dropped. An expired one is audited, and payments to the LSP then go ahead
+     * on the repaired books, as before.
+     */
+    fun awaitsLspBooks(
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+        maxAgeSecs: Long = Constants.AWAIT_LSP_BOOKS_MAX_SECS,
+    ): Boolean {
+        val cutoff = (nowSecs - maxAgeSecs).toString()
+        // A mark stamped while the clock ran ahead counts as run out, not as waiting longer.
+        val outOfTime = "(a.created_at < ? OR a.created_at > ?)"
+        val times = arrayOf(cutoff, nowSecs.toString())
+        val unanswered =
+            "EXISTS (SELECT 1 FROM channels c WHERE c.user_channel_id = a.user_channel_id " +
+                "AND c.sync_version <= a.sync_version)"
+        val db = writableDatabase
+        db.execSQL("BEGIN IMMEDIATE")
+        try {
+            val expired =
+                db.rawQuery(
+                        "SELECT payment_id FROM awaiting_lsp_books a " +
+                            "WHERE $outOfTime AND $unanswered",
+                        times,
+                    )
+                    .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            db.execSQL(
+                "DELETE FROM awaiting_lsp_books WHERE payment_id IN " +
+                    "(SELECT payment_id FROM awaiting_lsp_books a " +
+                    "WHERE $outOfTime OR NOT $unanswered)",
+                arrayOf<Any>(*times),
+            )
+            val waiting =
+                db.rawQuery("SELECT 1 FROM awaiting_lsp_books LIMIT 1", null).use {
+                    it.moveToFirst()
+                }
+            db.execSQL("COMMIT")
+            for (paymentId in expired) {
+                AuditService.log("LSP_BOOKS_WAIT_EXPIRED", mapOf("payment_id" to paymentId))
+            }
+            return waiting
+        } catch (e: Exception) {
+            try {
+                db.execSQL("ROLLBACK")
+            } catch (_: Exception) {}
+            throw e
+        }
     }
 
     /** Refreshes a channel's saved balance without touching its books. */
@@ -1705,13 +1791,32 @@ class DatabaseService(context: Context) :
                 } else if (currentBacking > 0L && sync.expectedUsd == currentExpected) {
                     currentBacking.coerceAtMost(receiverSats)
                 } else {
-                    TradeProtocol.syncBackingAfterDelta(
-                        receiverSats,
-                        currentBacking,
-                        currentExpected,
-                        sync.expectedUsd,
-                        trustedPrice,
-                    ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
+                    val backing =
+                        TradeProtocol.syncBackingAfterDelta(
+                            receiverSats,
+                            currentBacking,
+                            currentExpected,
+                            sync.expectedUsd,
+                            trustedPrice,
+                        ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
+                    // A sync that answers a send still waiting for the LSP's books carries the
+                    // backing the LSP booked for it, at its own price. Worked out from the target
+                    // change at today's price instead, the backing ends above the LSP's whenever
+                    // the price moved (also after a repair at a higher price, when the sync raises
+                    // the target), and the next payment to it pays the gap. Other corrections keep
+                    // the wallet's own backing, as before.
+                    val answersWaitingSend =
+                        db.rawQuery(
+                                "SELECT 1 FROM awaiting_lsp_books " +
+                                    "WHERE user_channel_id = ? AND sync_version < ? LIMIT 1",
+                                arrayOf(localUserChannelId, sync.syncVersion.toString()),
+                            )
+                            .use { it.moveToFirst() }
+                    if (answersWaitingSend && sync.backingSats > 0L) {
+                        minOf(backing, sync.backingSats)
+                    } else {
+                        backing
+                    }
                 }
             val cv =
                 ContentValues().apply {

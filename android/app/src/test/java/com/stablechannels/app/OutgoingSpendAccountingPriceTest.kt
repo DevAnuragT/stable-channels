@@ -44,6 +44,9 @@ class OutgoingSpendAccountingPriceTest {
     /** What the channel holds for the user, in msat. */
     private var liveMsat = 50_000_000L
 
+    /** Stability payments the app sent to the LSP, in msat. */
+    private val sentMsat = mutableListOf<Long>()
+
     @Before
     fun setUp() {
         context = RuntimeEnvironment.getApplication()
@@ -130,6 +133,12 @@ class OutgoingSpendAccountingPriceTest {
                         "getChannels" -> listOf(channel)
                         "getNode" -> node
                         "verifySignature" -> true
+                        "lightningSyncAgeSecs" -> 0L
+                        "signMessage" -> "sig"
+                        "sendStabilityPayment" -> {
+                            sentMsat += call.arguments[0] as Long
+                            "ee".repeat(32)
+                        }
                         else -> Answers.RETURNS_DEFAULTS.answer(call)
                     }
                 },
@@ -213,6 +222,7 @@ class OutgoingSpendAccountingPriceTest {
         paymentSucceeded(state)
 
         // 50,000 sats at $80,000 is $40.
+        assertFalse(db.awaitsLspBooks())
         assertEquals("completed", paymentStatus())
         assertEquals(60.0, db.loadChannel("7")!!.expectedUSD, 1e-9)
         assertEquals(50_000L, db.loadChannel("7")!!.backingSats)
@@ -387,5 +397,119 @@ class OutgoingSpendAccountingPriceTest {
             Thread.sleep(20)
         }
         assertTrue(db.deferredSyncMessages().isEmpty())
+    }
+
+    @Test
+    fun aPaymentToTheLspWaitsForTheLspsBooksOfAWaitingSend() {
+        val state = appAfterSend()
+        displayOnlyPrice(state, 100_000.0)
+        paymentSucceeded(state)
+
+        // The price rises 10% before the LSP's books for the send land.
+        trustedPrice(state, 110_000.0)
+        stabilityCheck(state)
+        assertTrue(sentMsat.isEmpty())
+
+        // The LSP booked the 50,000 sats at $100,000: $50 left, worth $55 now.
+        assertTrue(syncArrives(state, lspSync(50.0, 50_000L, 1L), "12".repeat(32)))
+        stabilityCheck(state)
+
+        // The LSP is owed $5 at $110,000.
+        assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    /** [sats] arrive over Lightning, through the app's receive handler. */
+    private fun received(state: AppState, sats: Long) {
+        liveMsat += sats * 1000
+        AppState::class
+            .java
+            .getDeclaredMethod(
+                "handlePaymentReceived",
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                String::class.java,
+                List::class.java,
+            )
+            .apply { isAccessible = true }
+            .invoke(state, "77".repeat(32), sats * 1000, "77".repeat(32), emptyList<Any>())
+    }
+
+    @Test
+    fun aPaymentToTheLspAfterAReceivePaysWhatTheLspsBooksOwe() {
+        val state = appAfterSend()
+        displayOnlyPrice(state, 100_000.0)
+        paymentSucceeded(state)
+
+        // 60,000 sats arrive: the books no longer sit above the channel balance.
+        received(state, 60_000L)
+        trustedPrice(state, 110_000.0)
+        stabilityCheck(state)
+        assertTrue(sentMsat.isEmpty())
+
+        // The LSP booked the 50,000 sats at $100,000: $50 backed by 50,000 sats.
+        assertTrue(syncArrives(state, lspSync(50.0, 50_000L, 1L), "12".repeat(32)))
+        assertEquals(50_000L, db.loadChannel("7")!!.backingSats)
+        stabilityCheck(state)
+
+        // $55 of backing against $50: the LSP is owed $5 at $110,000.
+        assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    @Test
+    fun aPaymentToTheLspAfterARepairAndAReceivePaysWhatTheLspsBooksOwe() {
+        val state = appAfterSend()
+        displayOnlyPrice(state, 100_000.0)
+        paymentSucceeded(state)
+
+        // The price returns at $110,000: the repair books the send at that price and the payment
+        // waits. Then 60,000 sats arrive.
+        trustedPrice(state, 110_000.0)
+        stabilityCheck(state)
+        received(state, 60_000L)
+        stabilityCheck(state)
+        assertTrue(sentMsat.isEmpty())
+
+        // The LSP's books raise the target back to $50, on its 50,000 sats.
+        assertTrue(syncArrives(state, lspSync(50.0, 50_000L, 1L), "12".repeat(32)))
+        assertEquals(50_000L, db.loadChannel("7")!!.backingSats)
+        stabilityCheck(state)
+
+        assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    @Test
+    fun aPaymentToTheLspWaitsForItsBooksAfterARepair() {
+        // A background run handled the send's success, so the send itself left no mark.
+        val state = appAfterSend()
+        trustedPrice(state, 110_000.0)
+        stabilityCheck(state)
+        assertTrue(sentMsat.isEmpty())
+
+        assertTrue(syncArrives(state, lspSync(50.0, 50_000L, 1L), "12".repeat(32)))
+        stabilityCheck(state)
+
+        assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    @Test
+    fun aWaitStampedWhileTheClockRanAheadDoesNotOutliveTheHour() {
+        val state = appAfterSend()
+        val now = System.currentTimeMillis() / 1000
+        db.markAwaitingLspBooks("ahead", "7", nowSecs = now + 86_400)
+
+        assertFalse(db.awaitsLspBooks(now))
+    }
+
+    @Test
+    fun theWaitForTheLspsBooksEndsAfterAnHour() {
+        val state = appAfterSend()
+        displayOnlyPrice(state, 100_000.0)
+        paymentSucceeded(state)
+        val now = System.currentTimeMillis() / 1000
+
+        assertTrue(db.awaitsLspBooks(now))
+        assertFalse(db.awaitsLspBooks(now + Constants.AWAIT_LSP_BOOKS_MAX_SECS + 1))
+        // Dropped, so the next check does not wait either.
+        assertFalse(db.awaitsLspBooks(now))
     }
 }

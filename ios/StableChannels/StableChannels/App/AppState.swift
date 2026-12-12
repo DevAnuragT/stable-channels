@@ -2674,6 +2674,21 @@ class AppState {
                 "payment_hash": paymentHashStr,
                 "reason": "untrusted_price"
             ])
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if !stableChannel.userChannelId.isEmpty {
+                do {
+                    try databaseService?.channelRepo.markAwaitingLspBooks(
+                        paymentId: paymentId.map { "\($0)" } ?? paymentHashStr,
+                        userChannelId: stableChannel.userChannelId
+                    )
+                } catch {
+                    AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: [
+                        "payment_hash": paymentHashStr,
+                        "error": error.localizedDescription
+                    ])
+                }
+            }
         }
 
         // Reconcile: if outgoing payment exceeded native BTC, deduct from stable
@@ -3694,6 +3709,17 @@ class AppState {
             "backing_sats": "\(stableChannel.backingSats)",
             "btc_price": "\(price)"
         ])
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to it
+        // wait for its books, as after a deferred send (a send whose success the notification
+        // extension handled has no mark of its own).
+        do {
+            try db.channelRepo.markAwaitingLspBooks(
+                paymentId: "repair:\(stableChannel.userChannelId):\(Int64(Date().timeIntervalSince1970))",
+                userChannelId: stableChannel.userChannelId
+            )
+        } catch {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: ["error": error.localizedDescription])
+        }
     }
 
     /// Evaluates stability action for the current channel state, allowing both positive
@@ -3766,6 +3792,14 @@ class AppState {
         // As price moves, the stability check detects drift and sends payments to rebalance.
 
         guard let result = evaluateStabilityAction(price: price), result.action == .pay else { return }
+
+        // A send's stable deduction still waits for the LSP's books (handlePaymentSuccessful
+        // without a trusted price). The LSP priced that send itself, so paying it now would pay the
+        // gap between the two prices. Unreadable counts as waiting.
+        if (try? databaseService?.channelRepo.awaitsLspBooks()) ?? true {
+            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: ["reason": "awaiting_lsp_books"])
+            return
+        }
 
         // Cooldown check
         let now = Int64(Date().timeIntervalSince1970)

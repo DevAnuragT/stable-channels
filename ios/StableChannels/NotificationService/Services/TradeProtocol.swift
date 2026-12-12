@@ -562,7 +562,8 @@ enum TradeProtocol {
         currentBackingSats: UInt64,
         currentExpectedUSD: Double,
         sync: TradeControlMessage.Sync,
-        price: Double
+        price: Double,
+        answersWaitingSend: Bool = false
     ) -> UInt64? {
         if normalizeExpectedUSD(sync.expectedUSD) == 0 {
             return min(currentBackingSats, sync.backingSats, receiverSats)
@@ -570,13 +571,22 @@ enum TradeProtocol {
         if currentBackingSats > 0, sync.expectedUSD == currentExpectedUSD {
             return min(currentBackingSats, receiverSats)
         }
-        return syncBackingAfterDelta(
+        guard let backing = syncBackingAfterDelta(
             receiverSats: receiverSats,
             currentBackingSats: currentBackingSats,
             currentExpectedUSD: currentExpectedUSD,
             newExpectedUSD: sync.expectedUSD,
             price: price
-        )
+        ) else { return nil }
+        // A sync that answers a send still waiting for the LSP's books carries the backing the LSP
+        // booked for it, at its own price. Worked out from the target change at today's price
+        // instead, the backing ends above the LSP's whenever the price moved (also after a repair at
+        // a higher price, when the sync raises the target), and the next payment to it pays the
+        // gap. Other corrections keep the wallet's own backing, as before.
+        if answersWaitingSend, sync.backingSats > 0 {
+            return min(backing, sync.backingSats)
+        }
+        return backing
     }
 
     /// Size, strict UTF-8 and field validation all run before signature work, so oversize or

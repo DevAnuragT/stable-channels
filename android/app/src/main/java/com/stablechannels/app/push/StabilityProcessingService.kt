@@ -1223,8 +1223,22 @@ class StabilityProcessingService : Service() {
             return
         }
         // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
-        // the app's next stability check.
-        DatabaseService(this).use { it.applyKeptSyncs(price) }
+        // the app's next stability check. A send whose deduction still waits for those books holds
+        // the payment: the LSP priced it itself, so paying now would pay the gap. Unreadable counts
+        // as waiting.
+        val awaitingLspBooks =
+            try {
+                DatabaseService(this).use { db ->
+                    db.applyKeptSyncs(price)
+                    db.awaitsLspBooks()
+                }
+            } catch (_: Exception) {
+                true
+            }
+        if (awaitingLspBooks) {
+            Log.d(TAG, "A send waits for the LSP's books, not paying")
+            return
+        }
 
         // Price rose — user owes LSP sats. Read channel state and send keysend.
         val channelState =

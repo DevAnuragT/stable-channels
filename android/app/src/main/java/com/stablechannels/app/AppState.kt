@@ -2840,6 +2840,24 @@ class AppState(private val context: Context) : ViewModel() {
         }
     }
 
+    /**
+     * True while a send's stable deduction waits for the LSP's books (see handlePaymentSuccessful).
+     * The LSP priced that send itself, so paying it before its books land would pay the gap between
+     * the two prices. Unreadable counts as waiting. Only the payment to the LSP waits.
+     */
+    private fun deductionAwaitsLspBooks(): Boolean {
+        val waiting =
+            try {
+                databaseService?.awaitsLspBooks() ?: false
+            } catch (_: Exception) {
+                true
+            }
+        if (waiting) {
+            AuditService.log("STABILITY_SKIP", mapOf("reason" to "awaiting_lsp_books"))
+        }
+        return waiting
+    }
+
     private fun deferSyncOrGiveUp(paymentHash: String, reason: String): Boolean {
         if (syncRetryTracker.recordAttemptAndShouldGiveUp(paymentHash)) {
             AuditService.log(
@@ -3222,6 +3240,18 @@ class AppState(private val context: Context) : ViewModel() {
                 "OUTGOING_RECONCILE_DEFERRED",
                 mapOf("payment_id" to (paymentId ?: ""), "reason" to "untrusted_price"),
             )
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if (userChannelId.isNotEmpty()) {
+                try {
+                    databaseService?.markAwaitingLspBooks(paymentId ?: paymentHash, userChannelId)
+                } catch (e: Exception) {
+                    AuditService.log(
+                        "LSP_BOOKS_WAIT_MARK_FAILED",
+                        mapOf("payment_id" to (paymentId ?: ""), "error" to (e.message ?: "")),
+                    )
+                }
+            }
         }
         // The transaction that mutates the books and the in-memory publish of its result run
         // under booksLock, and the publish re-reads the row rather than trusting the
@@ -4254,6 +4284,7 @@ class AppState(private val context: Context) : ViewModel() {
         val result = StabilityService.checkStabilityAction(sc, price)
 
         if (result.action == StabilityService.StabilityAction.PAY) {
+            if (deductionAwaitsLspBooks()) return
             val now = System.currentTimeMillis() / 1000
             if (now - sc.lastStabilityPayment < Constants.STABILITY_PAYMENT_COOLDOWN_SECS.toLong())
                 return
@@ -6511,6 +6542,17 @@ class AppState(private val context: Context) : ViewModel() {
                 "btc_price" to price,
             ),
         )
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to
+        // it wait for its books, as after a deferred send (a send whose success a background run
+        // handled has no mark of its own).
+        try {
+            db.markAwaitingLspBooks(
+                "repair:${sc.userChannelId}:${System.currentTimeMillis() / 1000}",
+                sc.userChannelId,
+            )
+        } catch (e: Exception) {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", mapOf("error" to (e.message ?: "")))
+        }
     }
 
     /**
